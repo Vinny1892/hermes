@@ -1,0 +1,7 @@
+# Pinned toolchain: keep in sync with the `rust:<version>` base image in
+# Dockerfile (CI checks this). Bump both together.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+targets = ["wasm32-unknown-unknown"]
+profile = "minimal"
