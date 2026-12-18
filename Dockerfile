@@ -1,65 +1,59 @@
-FROM rust:1.88-bookworm AS builder
+# syntax=docker/dockerfile:1
 
-WORKDIR /app
+# Must match `channel` in rust-toolchain.toml (CI job "versions" enforces it).
+ARG RUST_VERSION=1.100.1
+
+# ── Builder ──────────────────────────────────────────────────────────────────
+# trixie (glibc 2.41): the official prebuilt `dx` binary needs glibc >= 2.39.
+FROM rust:${RUST_VERSION}-trixie AS builder
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        clang \
-        libsqlite3-dev \
-        pkg-config \
-        curl \
+    && apt-get install -y --no-install-recommends clang pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
-RUN rustup target add wasm32-unknown-unknown
-RUN cargo install dioxus-cli --version 0.7.1 --locked
+# Pinned dx (version + sha256 live in the script, shared with CI).
+COPY scripts/install-dx.sh /tmp/install-dx.sh
+RUN sh /tmp/install-dx.sh /usr/local/bin
 
-COPY Cargo.toml Cargo.lock Dioxus.toml ./
+WORKDIR /app
+COPY rust-toolchain.toml ./
+RUN rustup show active-toolchain && rustup target add wasm32-unknown-unknown
+
+COPY Cargo.toml Cargo.lock Dioxus.toml tailwind.css ./
+COPY .cargo ./.cargo
 COPY assets ./assets
 COPY migrations ./migrations
 COPY src ./src
-COPY tailwind.css ./tailwind.css
 
-RUN cargo build --release --features "server web"
-RUN dx build --platform web --release --no-default-features --features web
+# One build: dx compiles the fullstack server binary and the WASM client and
+# lays them out as target/dx/hermes/release/web/{server,public/}.
+RUN dx build --platform web --release \
+    && test -x target/dx/hermes/release/web/server \
+    && test -d target/dx/hermes/release/web/public \
+    && mkdir -p /out/var/lib/hermes/uploads \
+    && cp -r target/dx/hermes/release/web /out/app
 
-RUN mkdir -p /out/public /out/assets /out/migrations \
-    && cp target/release/hermes /out/hermes \
-    && cp -r assets/. /out/assets/ \
-    && cp -r migrations/. /out/migrations/ \
-    && public_dir="$(find target/dx -type d -path '*/release/web/public' | head -n 1)" \
-    && test -n "$public_dir" \
-    && cp -r "$public_dir"/. /out/public/
+# ── Runtime ──────────────────────────────────────────────────────────────────
+# distroless/cc (Debian 13, same glibc as the builder): glibc + libgcc + CA
+# certs, no shell, no package manager. SQLite is bundled by sqlx and TLS goes
+# through rustls, so nothing else is needed.
+FROM gcr.io/distroless/cc-debian13:nonroot
 
-FROM debian:bookworm-slim
-
-ENV APP_DIR=/app \
-    HOST=0.0.0.0 \
+# HERMES_CONFIG points at an optional TOML file (mount a ConfigMap/Secret
+# there). If the file is absent, built-in defaults + the env vars below apply.
+ENV HOST=0.0.0.0 \
     PORT=8080 \
-    DATABASE_URL=sqlite:/var/lib/hermes/hermes.db \
+    HERMES_CONFIG=/etc/hermes/hermes.toml \
+    DATABASE_URL=sqlite:/var/lib/hermes/hermes.db?mode=rwc \
     STORAGE_DIR=/var/lib/hermes/uploads \
     RUST_LOG=hermes=info
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        ca-certificates \
-        libsqlite3-0 \
-    && rm -rf /var/lib/apt/lists/*
-
-RUN useradd --system --home-dir /app --shell /usr/sbin/nologin hermes \
-    && mkdir -p /app /var/lib/hermes/uploads \
-    && chown -R hermes:hermes /app /var/lib/hermes
-
-COPY --from=builder /out/hermes /app/hermes
-COPY --from=builder /out/assets /app/assets
-COPY --from=builder /out/public /app/public
-COPY --from=builder /out/migrations /app/migrations
+COPY --from=builder --chown=65532:65532 /out/var/lib/hermes /var/lib/hermes
+COPY --from=builder /out/app /app
 
 WORKDIR /app
-
+USER 65532:65532
 VOLUME ["/var/lib/hermes"]
-
 EXPOSE 8080
 
-USER hermes
-
-CMD ["/app/hermes"]
+ENTRYPOINT ["/app/server"]
