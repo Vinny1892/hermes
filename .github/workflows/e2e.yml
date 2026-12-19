@@ -276,11 +276,12 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.IMAGE }}
+          flavor: latest=false
+          # Preserve the release ref exactly (for example `v0.1.0`); do not
+          # synthesize `latest`, semver aliases, or SHA tags.
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+            type=ref,event=tag
             type=edge,branch=master
-            type=sha,format=long
 
       - name: Create manifest list
         working-directory: ${{ runner.temp }}/digests
