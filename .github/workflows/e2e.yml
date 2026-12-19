@@ -3,17 +3,56 @@ name: CI
 on:
   push:
     branches: [master, main]
+    tags: ['v*']
   pull_request:
 
+# Read-only by default; only the publish jobs get `packages: write`.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: ghcr.io/vinny1892/hermes
+
 jobs:
+  versions:
+    name: Pinned versions are consistent
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: rust-toolchain.toml == Dockerfile, dx == dioxus
+        run: |
+          set -eu
+          rust_toolchain=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
+          rust_docker=$(sed -nE 's/^ARG RUST_VERSION=(.+)$/\1/p' Dockerfile)
+          dx=$(sed -nE 's/^DX_VERSION=(.+)$/\1/p' scripts/install-dx.sh)
+          dioxus=$(awk '/^name = "dioxus"$/ { getline; gsub(/version = |"/, ""); print; exit }' Cargo.lock)
+          echo "rustc (toolchain file): $rust_toolchain"
+          echo "rustc (Dockerfile):     $rust_docker"
+          echo "dioxus (Cargo.lock):    $dioxus"
+          echo "dx (install-dx.sh):     $dx"
+          test -n "$rust_toolchain" && test "$rust_toolchain" = "$rust_docker"
+          test -n "$dioxus" && test "$dioxus" = "$dx"
+          {
+            echo "| component | version |"
+            echo "|---|---|"
+            echo "| rustc | $rust_toolchain |"
+            echo "| dioxus | $dioxus |"
+            echo "| dx | $dx |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
   test:
     name: Unit & integration tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustc --version
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
@@ -30,16 +69,14 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
+      - name: Install pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustc --version
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
 
-      - name: Install dx CLI
-        run: curl -sSL https://dioxuslabs.com/install.sh | bash
+      - name: Install pinned dx CLI
+        run: sh scripts/install-dx.sh "$HOME/.cargo/bin"
 
       - name: Build release bundle (server + WASM frontend)
         run: dx build --platform web --release
@@ -95,3 +132,165 @@ jobs:
           name: playwright-report
           path: e2e/playwright-report/
           retention-days: 7
+
+  # ── Container image ──────────────────────────────────────────────────────────
+  # Native runners per arch (no QEMU). Builds, smoke-tests the image under the
+  # production limits (0.5 CPU / 256Mi) and fills the GHA layer cache that the
+  # publish job reuses. Never pushes.
+  image:
+    name: Image (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Build image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          tags: hermes:ci
+          cache-from: type=gha,scope=image-${{ matrix.arch }}
+          cache-to: type=gha,scope=image-${{ matrix.arch }},mode=max
+
+      - name: Smoke test (GET /login == 200 under 500m/256Mi)
+        run: |
+          set -eu
+          user=$(docker image inspect hermes:ci --format '{{.Config.User}}')
+          echo "image user: $user"
+          case "$user" in ''|0|root|0:*|root:*) echo "image runs as root" >&2; exit 1;; esac
+          docker run -d --name hermes --cpus 0.5 --memory 256m -p 8080:8080 hermes:ci
+          code=000
+          for _ in $(seq 1 60); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/login || true)
+            [ "$code" = 200 ] && break
+            sleep 1
+          done
+          # The first boot logs a generated admin password: never print it.
+          docker logs hermes 2>&1 | grep -v -i password || true
+          echo "GET /login -> $code"
+          test "$code" = 200
+          docker stats --no-stream --format 'mem={{.MemUsage}} cpu={{.CPUPerc}}' hermes
+          test "$(docker inspect hermes --format '{{.State.Running}}')" = true
+
+      - name: Image size
+        run: |
+          size=$(docker image inspect hermes:ci --format '{{.Size}}')
+          mib=$(awk -v s="$size" 'BEGIN { printf "%.1f", s / 1048576 }')
+          echo "linux/${{ matrix.arch }}: ${mib} MiB (uncompressed)"
+          echo "| linux/${{ matrix.arch }} | ${mib} MiB (uncompressed) |" >> "$GITHUB_STEP_SUMMARY"
+
+  # ── Publish (tags v* and master only) ───────────────────────────────────────
+  # Rebuilds from the warm GHA cache of the `image` job and pushes each arch
+  # by digest; `manifest` stitches them into one multi-arch tag.
+  publish:
+    name: Publish (${{ matrix.arch }})
+    if: github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/master')
+    needs: [versions, test, e2e, image]
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image labels
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=image-${{ matrix.arch }}
+
+      - name: Export digest
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          digest='${{ steps.build.outputs.digest }}'
+          touch "$RUNNER_TEMP/digests/${digest#sha256:}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  manifest:
+    name: Publish multi-arch manifest
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digest-*
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tags
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: latest=false
+          # Preserve the release ref exactly (for example `v0.1.0`); do not
+          # synthesize `latest`, semver aliases, or SHA tags.
+          tags: |
+            type=ref,event=tag
+            type=edge,branch=master
+
+      - name: Create manifest list
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          set -eu
+          test "$(ls | wc -l)" = 2
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf '${{ env.IMAGE }}@sha256:%s ' *)
+
+      - name: Inspect
+        run: docker buildx imagetools inspect '${{ env.IMAGE }}:${{ steps.meta.outputs.version }}'
